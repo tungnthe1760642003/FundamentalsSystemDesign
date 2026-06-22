@@ -1,0 +1,6 @@
+@scaling_service_dotnet_HostAddress = http://localhost:5224
+
+GET {{scaling_service_dotnet_HostAddress}}/weatherforecast/
+Accept: application/json
+
+###

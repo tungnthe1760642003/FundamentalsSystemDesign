@@ -1,0 +1,344 @@
+# Cẩm Nang Học System Design Cho Người Mới Bắt Đầu (C# .NET)
+
+*Tài liệu này được tổng hợp và biên soạn dành riêng cho người mới học thiết kế hệ thống. Tài liệu kết hợp phương pháp **Thực hành dẫn dắt Lý thuyết**, đồng thời tích hợp sâu các kiến thức nâng cao từ hai nguồn tài liệu chuẩn mực thế giới: **System Design Primer (Donne Martin)** và **Tài liệu hướng dẫn Nginx HTTP Load Balancing chính thức**.*
+
+---
+
+## 🧭 Lộ trình 4 Khái niệm Nền tảng
+
+```mermaid
+graph LR
+    A[1. Load Balancing] --> B[2. Scaling]
+    B --> C[3. CAP Theorem]
+    C --> D[4. Design Process]
+    style A fill:#f9f,stroke:#333,stroke-width:2px
+    style B fill:#bbf,stroke:#333,stroke-width:2px
+    style C fill:#fbb,stroke:#333,stroke-width:2px
+    style D fill:#bfb,stroke:#333,stroke-width:2px
+```
+
+---
+
+## 1. Lời mở đầu: Câu chuyện Phỏng vấn Senior vs Mid-level
+
+**"Website bỗng dưng sập vào giờ cao điểm — em sẽ xử lý thế nào?"** — một Senior Engineer đặt câu hỏi khi phỏng vấn. 
+
+* **Mid-level Developer đáp**: *"Em sẽ tối ưu lại code, viết lại câu query Database cho nhanh hơn, hoặc refactor lại các hàm tính toán."*
+* **Senior Engineer đánh giá**: Câu trả lời này thiếu chiều sâu. Nếu luồng truy cập (traffic) vượt quá giới hạn vật lý của CPU, RAM hoặc băng thông mạng của một máy đơn lẻ, thì dù dòng code của bạn có hoàn hảo đến đâu, máy chủ đó vẫn sẽ sụp đổ. Vấn đề nằm ở **Kiến trúc hệ thống**, không phải ở từng dòng code riêng lẻ.
+
+Để giải quyết vấn đề này, chúng ta cần học cách xây dựng hệ thống phân tán chịu lỗi cao. Dưới đây là bài học thực hành dựng một cụm **Status Service bằng C# / ASP.NET Core** đặt sau một **Nginx Load Balancer**, chạy hoàn toàn trên **Docker Compose**.
+
+---
+
+## 2. Phần 1: Thực Hành Dẫn Dắt Lý Thuyết (Hands-on Lab)
+
+Chúng ta sẽ dựng một cụm gồm 5 node (replica) chạy ứng dụng ASP.NET Core để quan sát cách Load Balancer phân chia tải, đo độ trễ, và theo dõi các chỉ số metrics độc lập trên từng node.
+
+### 2.1. Kiến trúc hệ thống và Thành phần
+
+```
+                                      ┌──► Status Service Node 1 (:3000)
+                                      ├──► Status Service Node 2 (:3000)
+Client ──► Nginx Load Balancer (:8080) ├──► Status Service Node 3 (:3000)
+                                      ├──► Status Service Node 4 (:3000)
+                                      └──► Status Service Node N (:3000)
+```
+
+* **Nginx (Load Balancer)**: Cổng giao tiếp duy nhất (Single Entry Point). Nhận tất cả yêu cầu từ Client gửi vào cổng `8080` và điều phối chúng xuống các Node API C# bên dưới theo thuật toán xoay vòng **Round-robin**.
+* **Status Service (ASP.NET Core)**: Ứng dụng siêu nhẹ chạy ở cổng nội bộ `3000` với 3 API chính:
+  * `GET /api/status`: Kiểm tra trạng thái máy chủ (Health Check).
+  * `GET /api/heavy`: Chạy các tác vụ nặng ngốn CPU (Stress CPU).
+  * `GET /api/metrics`: Đo lường tài nguyên RAM/Uptime thực tế của tiến trình.
+
+---
+
+### 2.2. Giải thích Code và Bản chất Hệ thống phân tán
+
+Mỗi Node C# hoạt động như một tiến trình (Process) độc lập trong Docker Container riêng, có vùng nhớ RAM riêng biệt.
+
+#### 2.2.1. `servedBy` — Fingerprint xác minh phân tải
+Hãy xem phương thức trong [StatusController.cs](file:///d:/SystemDesign/system-design-mastery-module-1-fundamentals-of-system-design/0-core-concepts-and-metrics/status-service-dotnet/Controllers/StatusController.cs):
+```csharp
+[HttpGet("status")]
+public IActionResult GetStatus()
+{
+    Interlocked.Increment(ref _requestCount);
+    var hostname = Environment.MachineName; // Trả về Container ID trong Docker
+    _logger.LogInformation("Request handled by: {Hostname}", hostname);
+    return Ok(new { status = "ok", servedBy = hostname, timestamp = DateTime.UtcNow.ToString("o") });
+}
+```
+> [!NOTE]
+> `Environment.MachineName` trả về ID của container Docker đang chạy code đó. Khi scale nhiều bản sao, mỗi container có một ID riêng biệt. Đây chính là **vân tay (fingerprint)** giúp ta biết chính xác Nginx đang chuyển tiếp request đến máy chủ nào.
+> 
+> *Khác biệt với Node.js đơn luồng:* ASP.NET Core xử lý đa luồng từ Thread Pool, do đó biến đếm `_requestCount` phải tăng bằng phương thức an toàn nguyên tử `Interlocked.Increment` để tránh mất dữ liệu khi nhiều luồng truy cập cùng lúc.
+
+#### 2.2.2. Tác vụ CPU-bound — Chứng minh phân phối công việc nặng
+```csharp
+[HttpGet("heavy")]
+public IActionResult RunHeavy([FromQuery] long load = 10_000_000)
+{
+    var sw = Stopwatch.StartNew();
+    double result = 0;
+    for (long i = 0; i < load; i++)
+    {
+        result += Math.Sqrt(i) * Math.Atan(i); // Mô phỏng tác vụ CPU-bound nặng
+    }
+    sw.Stop();
+    Interlocked.Increment(ref _requestCount);
+    return Ok(new { 
+        servedBy = Environment.MachineName, 
+        duration = $"{sw.ElapsedMilliseconds}ms",
+        iterations = load, 
+        result = "completed" 
+    });
+}
+```
+> [!TIP]
+> Vòng lặp tính căn bậc hai và arc tangent mô phỏng các tác vụ nặng thực tế như xử lý đa phương tiện, tính toán số liệu hoặc tổng hợp báo cáo. Mục đích là để kiểm chứng Load Balancer không chỉ rải đều các request nhẹ, mà còn chia sẻ đều gánh nặng tính toán CPU để tránh làm nghẽn bất kỳ máy chủ nào.
+
+#### 2.2.3. Metrics per-instance — Tại sao cần Aggregate
+```csharp
+[HttpGet("metrics")]
+public IActionResult GetMetrics()
+{
+    Interlocked.Increment(ref _requestCount);
+    var usedBytes = GC.GetTotalMemory(forceFullCollection: false); // RAM managed heap thực tế
+    var memoryUsageMB = Math.Round(usedBytes / 1024.0 / 1024.0, 2);
+    var uptimeSeconds = (long)(DateTime.UtcNow - _startTime).TotalSeconds;
+    return Ok(new { 
+        servedBy = Environment.MachineName, 
+        requestCount = _requestCount,
+        uptimeSeconds, 
+        memoryUsageMB, 
+        timestamp = DateTime.UtcNow.ToString("o") 
+    });
+}
+```
+> [!IMPORTANT]
+> `GC.GetTotalMemory(false)` lấy trực tiếp lượng bộ nhớ RAM mà Garbage Collector của .NET đang quản lý mà không ép dọn rác, phản ánh chính xác áp lực tài nguyên của tiến trình.
+> 
+> Mỗi bản sao máy chủ tự đếm `_requestCount` và `_startTime` của riêng nó. Đây là **metrics per-instance (chỉ số cục bộ)**. Khi gọi API qua Load Balancer nhiều lần, bạn sẽ thấy các con số này khác nhau. Điều này chứng minh vì sao trên production thực tế, chúng ta phải thu thập và gom các chỉ số này về một trung tâm giám sát chung (ví dụ dùng Prometheus và OpenTelemetry) chứ không thể xem lẻ tẻ từng node.
+
+---
+
+### 2.3. Hướng dẫn khởi chạy & Kiểm thử
+
+#### Bước 1: Khởi động cụm 5 replica Status Service chạy .NET Core
+Mở PowerShell tại thư mục làm việc của bài học và gõ lệnh:
+```bash
+# Khởi chạy cụm với 5 node chạy C#
+docker compose -f 0-core-concepts-and-metrics/.docker/compose-dotnet.yaml up -d --build --scale status-service=5
+```
+
+#### Bước 2: Chạy 4 luồng kiểm thử thực tế
+
+##### 🟢 Luồng 1 — Kiểm tra phân tán tải (Round-robin)
+Gọi liên tục endpoint kiểm tra trạng thái:
+* **PowerShell**: `Invoke-RestMethod -Uri http://localhost:8080/api/status`
+* **cURL**: `curl -s http://localhost:8080/api/status`
+* **Kết quả**: Mỗi lần gọi, giá trị `"servedBy"` sẽ thay đổi xoay vòng giữa 5 Container ID khác nhau. Xác nhận Nginx phân tải Round-robin đều và khử điểm chết SPOF thành công!
+
+##### 🟡 Luồng 2 — Kiểm tra phân phối tác vụ nặng (Stress CPU)
+Gửi yêu cầu tính toán nặng (ví dụ chạy 10 triệu vòng lặp):
+* **PowerShell**: `Invoke-RestMethod -Uri "http://localhost:8080/api/heavy?load=10000000"`
+* **cURL**: `curl -s "http://localhost:8080/api/heavy?load=10000000"`
+* **Kết quả**: Request nặng vẫn được rải đều qua các container, máy tính không bị treo cứng vì tải nặng được chia cho 5 luồng xử lý riêng biệt.
+
+##### 🔵 Luồng 3 — Giám sát metrics độc lập từng Node
+Gọi endpoint metrics:
+* **cURL**: `curl -s http://localhost:8080/api/metrics`
+* **Kết quả**: Giá trị `requestCount` và `uptimeSeconds` của mỗi máy chủ là độc lập. Gọi nhiều lần sẽ thấy các con số chênh lệch nhau tùy theo số request mà node đó nhận được.
+
+##### 🔴 Luồng 4 — Kiểm thử khả năng tự phục hồi khi có sự cố (Failover)
+Chủ động "giết" một container để mô phỏng sập máy chủ vật lý:
+1. Liệt kê tên các container đang chạy:
+   `docker ps --filter "name=status-service" --format "{{.Names}}"`
+2. Giết chết một container bất kỳ:
+   `docker kill <tên-container-vừa-hiển-thị>`
+3. Gọi lại API status:
+   `curl -s http://localhost:8080/api/status`
+* **Kết quả**: API vẫn trả về mã **200 OK** bình thường! Nginx tự phát hiện node vừa sập và chuyển hướng cuộc gọi sang 4 node còn khỏe mạnh. Hệ thống không hề bị gián đoạn hoạt động!
+
+---
+
+## 3. Phần 2: Lý Thuyết Đo Lường & Các Mối Đánh Đổi (Trade-offs)
+
+Thiết kế hệ thống lớn không phải là câu chuyện "chạy được" hay "không chạy được", mà là nghệ thuật cân bằng và đánh đổi giữa các chỉ số trực giao.
+
+### 3.1. Scalability (Khả năng mở rộng) & Availability (Tính sẵn sàng)
+* **Scalability**: Khả năng chịu tải tăng thêm khi bổ sung thêm tài nguyên phần cứng. 
+  * *Mở rộng ngang (Horizontal)*: Thêm máy chủ chạy song song đứng sau Load Balancer. Đây là chiến lược mở rộng vô hạn vì bạn không bị giới hạn phần cứng của một máy đơn lẻ.
+* **Availability**: Tỷ lệ phần trăm thời gian hệ thống hoạt động bình thường trên tổng thời gian (ví dụ cam kết SLA 99.99% - tương đương hệ thống chỉ được sập tối đa 52 phút trong cả năm).
+* **Điểm chung**: Khi chúng ta thực hiện nhân bản cụm máy chủ và gom chúng sau Load Balancer, chúng ta đạt được cả hai: tăng sức chịu tải (Scalability) VÀ loại bỏ điểm chết duy nhất SPOF để nâng cao tính sẵn sàng (Availability).
+
+### 3.2. Latency (Độ trễ) & Throughput (Băng thông/Sức tải)
+* **Latency**: Thời gian trọn gói để xử lý một yêu cầu (từ lúc Client gửi đi đến lúc nhận phản hồi).
+* **Throughput**: Số lượng yêu cầu mà hệ thống có thể xử lý thành công trong một giây (RPS - Requests Per Second).
+* **Sự đánh đổi**: 
+  * Để tăng Throughput, người ta thường dùng cơ chế **Gộp lô (Batching)** (ví dụ: gom 100 câu lệnh ghi DB vào ghi một lần). Việc này giúp tăng Throughput tổng, nhưng làm tăng Latency của từng câu ghi đơn lẻ (ví dụ: câu lệnh thứ 1 phải đứng đợi đủ 100 câu mới được ghi).
+
+### 3.3. Cạm bẫy của Độ trễ trung bình (Average Latency Trap)
+Trong giám sát hệ thống, **Độ trễ trung bình là một cú lừa lớn**.
+* *Ví dụ*: Bạn có 100 request. 99 request xử lý mất 1ms. 1 request bị kẹt xử lý mất 10.000ms (10 giây).
+* Độ trễ trung bình sẽ là: $\frac{(99 \times 1) + 10000}{100} \approx 101$ms.
+* Nhìn vào con số 101ms, bạn nghĩ hệ thống vẫn chạy ổn. Nhưng thực chất, 1% khách hàng của bạn đã phải đợi đến 10 giây và có khả năng rất cao họ đã tắt ứng dụng vì quá chậm. Ở quy mô lớn (hàng triệu request), 1% là hàng chục ngàn khách hàng có trải nghiệm tồi tệ.
+* **Giải pháp**: Luôn theo dõi độ trễ theo **phân vị (Percentile)** như **P95** (95% request chạy nhanh hơn thời gian này) và **P99** (99% request chạy nhanh hơn thời gian này) để phát hiện chính xác các đỉnh trễ bất thường.
+
+### 3.4. Lỗi Health check quá nhạy gây hiện tượng Nhấp nháy (Flapping)
+* **Hiện tượng**: Khi cấu hình Load Balancer, nếu đặt ngưỡng kiểm tra sức khỏe quá nghiêm ngặt (ví dụ: ping lỗi 1 lần là đánh dấu node chết ngay lập tức).
+* Khi một node bị chậm tạm thời do quá tải CPU hoặc do dọn rác (Garbage Collection Pause), Load Balancer coi node đó đã chết và đá nó ra khỏi pool.
+* Lượng traffic khổng lồ lập tức bị dồn sang các node còn lại, khiến các node này quá tải theo và tiếp tục bị LB đánh dấu chết.
+* Node đầu tiên sau khi hết chậm lại được LB nhận diện là "sống", nhận toàn bộ tải rồi lại sập tiếp. Chu kỳ này lặp lại liên tục làm cụm máy chủ co giãn hỗn loạn.
+* **Giải pháp**: Thiết lập ngưỡng phục hồi/thất bại hợp lý (ví dụ: ping lỗi liên tiếp 3 lần mới coi là sập, và ping thành công 2 lần mới cho hoạt động lại) kèm thời gian chờ (interval) phù hợp.
+
+### 3.5. Stateless vs Stateful Service
+* **Stateless**: Máy chủ không lưu trữ bất kỳ dữ liệu phiên (Session/State) nào trên bộ nhớ RAM nội cục. Bất kỳ request nào của Client gửi đến cũng có thể được xử lý thành công bởi bất kỳ node nào trong cụm.
+* **Stateful**: Máy chủ lưu trạng thái đăng nhập hoặc giỏ hàng trực tiếp trên RAM cục bộ của nó. Nếu Load Balancer chuyển request sang node khác, người dùng sẽ bị đăng xuất hoặc mất giỏ hàng.
+* **Quy tắc vàng**: Để hệ thống có thể Mở rộng ngang (Scale Out) mượt mà, ứng dụng API phải là **Stateless**. Mọi thông tin trạng thái phải được đẩy ra lưu trữ tập trung ở tầng Cơ sở dữ liệu (Database) hoặc Bộ đệm phân tán (**Redis Cache**).
+
+---
+
+## 4. Phần 3: Kiến Thức Nâng Cao Từ Nginx Load Balancing Docs & System Design Primer
+
+Để tiến sâu hơn vào thiết kế hệ thống thực tế, dưới đây là các cấu hình và mô hình kiến trúc chuẩn được đúc kết từ tài liệu gốc của Nginx và tài liệu kinh điển System Design Primer.
+
+### 4.1. Các thuật toán định tuyến nâng cao của Nginx (Upstream Load Balancing)
+
+Trong thực tế, ngoài **Round Robin (xoay vòng mặc định)**, Nginx hỗ trợ các phương pháp phân tải thông minh hơn tùy thuộc vào đặc thù ứng dụng:
+
+1. **Least Connections (Ít kết nối nhất)**:
+   * *Cơ chế*: Nginx chuyển hướng request mới đến máy chủ nào đang có số lượng kết nối hoạt động (active connections) ít nhất tại thời điểm đó.
+   * *Khi nào dùng*: Cực kỳ tối ưu khi các request có thời gian xử lý không đồng đều (ví dụ: một số request gọi truy vấn báo cáo nặng mất 5 giây, một số request chỉ đọc cấu hình mất 5ms). Thuật toán này ngăn chặn việc dồn ứ các request nặng vào một node.
+   * *Cấu hình Nginx*:
+     ```nginx
+     upstream my_backend {
+         least_conn; # Kích hoạt thuật toán
+         server status-node1:3000;
+         server status-node2:3000;
+     }
+     ```
+
+2. **IP Hash (Băm địa chỉ IP)**:
+   * *Cơ chế*: Nginx sử dụng địa chỉ IPv4 hoặc IPv6 của Client làm khóa băm (hash key) để quyết định node xử lý. Công thức băm đảm bảo rằng **cùng một địa chỉ IP client sẽ luôn được gửi đến cùng một máy chủ backend** (trừ khi máy đó sập).
+   * *Khi nào dùng*: Hữu ích cho các ứng dụng cũ mang tính chất **Stateful** (lưu trữ Session trên RAM cục bộ của máy chủ). Nhờ IP Hash, client không bị mất trạng thái phiên làm việc giữa các lần click chuột.
+   * *Cấu hình Nginx*:
+     ```nginx
+     upstream my_backend {
+         ip_hash; # Kích hoạt thuật toán
+         server status-node1:3000;
+         server status-node2:3000;
+     }
+     ```
+
+3. **Weighted Load Balancing (Phân tải theo trọng số)**:
+   * *Cơ chế*: Bạn có thể chỉ định năng lực xử lý phần cứng của từng node bằng cách gán trọng số (`weight`). Node có weight cao hơn sẽ nhận được nhiều traffic hơn.
+   * *Cấu hình Nginx*:
+     ```nginx
+     upstream my_backend {
+         server status-node-manh:3000 weight=3; # Nhận 3 request
+         server status-node-yeu:3000  weight=1; # Nhận 1 request
+     }
+     ```
+
+---
+
+### 4.2. Cơ chế Passive Health Check (Kiểm tra sức khỏe thụ động) của Nginx
+
+Nginx có thể tự động cô lập một máy chủ backend bị hỏng mà không cần chạy các đoạn script ping liên tục nhờ cơ chế giám sát phản hồi trực tiếp từ traffic thật:
+
+* **`max_fails`**: Số lần giao tiếp lỗi liên tiếp cho phép giữa Nginx và máy chủ backend trước khi đánh dấu máy chủ đó là không hoạt động. Mặc định là 1.
+* **`fail_timeout`**: Khoảng thời gian máy chủ bị coi là sập (không nhận traffic) sau khi vượt quá số lần lỗi `max_fails`, đồng thời cũng là khoảng thời gian để đếm số lần lỗi liên tiếp.
+* *Ví dụ thực tế cấu hình chống lỗi Flapping*:
+  ```nginx
+  upstream my_backend {
+      # Nếu node-1 gọi lỗi liên tiếp 3 lần trong vòng 30 giây,
+      # Nginx sẽ cô lập node này và không gửi request đến nó trong 30 giây tiếp theo.
+      server status-node1:3000 max_fails=3 fail_timeout=30s;
+      server status-node2:3000 max_fails=3 fail_timeout=30s;
+  }
+  ```
+
+---
+
+### 4.3. Mô hình Caching nâng cao (từ System Design Primer)
+
+Để giảm độ trễ (latency) của hệ thống xuống mức tối thiểu và bảo vệ Database khỏi bị nghẽn tải, bạn cần hiểu rõ 3 mô hình ghi dữ liệu cache chính:
+
+```
+[Mô hình Cache-aside (Read-through)]
+Client ──► API Server ──(1. Đọc Cache)──► Redis Cache
+             │
+             ├──(2. Cache Miss - Đọc DB)──► Database
+             └──(3. Ghi ngược lại Cache)──► Redis Cache
+```
+
+1. **Cache-aside (Lazy Loading)**:
+   * *Hoạt động*: Ứng dụng đọc dữ liệu từ cache trước. Nếu có dữ liệu (Cache Hit), trả về ngay. Nếu không có (Cache Miss), ứng dụng sẽ đọc dữ liệu từ Database, trả về cho Client, và ghi ngược lại vào cache để lần sau truy cập nhanh hơn.
+   * *Ưu điểm*: Tiết kiệm bộ nhớ RAM vì chỉ lưu những dữ liệu được truy cập thường xuyên. Hệ thống vẫn chạy được nếu Cache sập (API gọi trực tiếp vào DB).
+   * *Nhược điểm*: Lần đầu tiên truy cập sẽ bị chậm (Cache Miss). Dữ liệu trong cache có thể bị cũ (Stale Data) nếu DB bị cập nhật nhưng cache chưa kịp xóa.
+
+2. **Write-through (Ghi đồng thời)**:
+   * *Hoạt động*: Khi có dữ liệu mới hoặc cập nhật, ứng dụng sẽ ghi đồng thời vào cả Cache và Database. Chỉ khi cả hai ghi thành công mới báo kết quả thành công cho Client.
+   * *Ưu điểm*: Dữ liệu trong cache luôn mới nhất và đồng nhất hoàn toàn với DB. Lượt đọc sau đó luôn trúng cache (Cache Hit) với độ trễ cực thấp.
+   * *Nhược điểm*: Tác vụ ghi bị chậm (phải đợi ghi cả hai nơi). Bộ nhớ RAM cache dễ bị lãng phí do lưu cả những dữ liệu hiếm khi được đọc.
+
+3. **Write-behind / Write-back (Ghi ngầm bất đồng bộ)**:
+   * *Hoạt động*: Ứng dụng ghi dữ liệu cực nhanh vào Cache và báo thành công ngay lập tức cho Client. Sau đó, một tiến trình chạy ngầm (background worker) sẽ gom các dữ liệu từ cache và ghi xuống Database sau.
+   * *Ưu điểm*: Tốc độ ghi nhanh nhất hệ thống (giảm độ trễ ghi xuống < 2ms). Rất phù hợp cho các tác vụ ghi dồn dập (ví dụ: đếm lượt click, ghi log game).
+   * *Nhược điểm*: Nguy cơ mất dữ liệu cực cao. Nếu máy chủ cache bị sập nguồn điện đột ngột trước khi kịp đồng bộ xuống DB, các dữ liệu lưu tạm trên RAM sẽ biến mất vĩnh viễn.
+
+---
+
+### 4.4. Cơ sở dữ liệu: Replication và Sharding
+
+Khi dữ liệu và lượng truy cập vượt quá giới hạn của một máy chủ cơ sở dữ liệu đơn lẻ:
+
+* **Database Replication (Bản sao cơ sở dữ liệu)**:
+  * Mô hình **Master-Slave (Primary-Secondary)**: Toàn bộ tác vụ ghi dữ liệu (Write) được gửi tới node Master. Node Master đồng bộ dữ liệu sang một hoặc nhiều node Slave. Các tác vụ đọc dữ liệu (Read) của người dùng sẽ được phân tải xuống các node Slave.
+  * *Mục tiêu*: Phục vụ cho các hệ thống có đặc thù **Đọc nhiều - Ghi ít** (Read-heavy) như mạng xã hội, báo điện tử.
+* **Database Sharding (Phân mảnh cơ sở dữ liệu dọc/ngang)**:
+  * Chia nhỏ một bảng dữ liệu khổng lồ thành nhiều phần nhỏ (Shards) đặt trên các máy chủ vật lý khác nhau dựa trên một khóa phân mảnh (Shard Key - ví dụ băm theo User_ID).
+  * *Mục tiêu*: Giải quyết giới hạn vật lý của ổ đĩa cứng khi tổng dung lượng dữ liệu vượt quá sức chứa của 1 máy chủ đơn lẻ.
+
+---
+
+## 5. Phần 4: Bộ Câu Hỏi Phỏng Vấn Thực Chiến (Interview Q&A)
+
+### Câu hỏi 1: Bạn hiểu thế nào về Single Point of Failure (SPOF)?
+* **Ý nghĩa câu hỏi**: Người phỏng vấn muốn nghe về khả năng xảy ra lỗi dây chuyền (cascading failure) và các giải pháp thực tế sử dụng tính dư thừa (Redundancy).
+* **Trả lời mẫu**: SPOF là một điểm/thành phần duy nhất trong kiến trúc hệ thống mà nếu nó gặp sự cố hoặc sập, toàn bộ hệ thống sẽ ngừng hoạt động ngay lập tức (ví dụ: chỉ chạy duy nhất 1 instance database hoặc 1 máy chủ web). Cách loại bỏ SPOF là thiết lập tính dư thừa (Redundancy - chạy nhiều node dự phòng song song) kết hợp với các bộ điều phối tải (Load Balancer) để phát hiện và tự động chuyển hướng lưu lượng (Failover) khỏi node lỗi.
+
+### Câu hỏi 2: Giữa Latency và Throughput, chỉ số nào quan trọng hơn?
+* **Ý nghĩa câu hỏi**: Đánh giá tư duy phân tích bài toán và khả năng đánh đổi (trade-off) trong thiết kế.
+* **Trả lời mẫu**: Không có chỉ số nào quan trọng hơn một cách tuyệt đối, tùy thuộc vào mục tiêu nghiệp vụ của hệ thống. 
+  * Với các hệ thống như game thời gian thực (real-time) hoặc chat, **Latency** là sống còn vì người dùng cần phản hồi tức thì.
+  * Với các hệ thống xử lý dữ liệu lớn (data pipeline, batch processing), **Throughput** là ưu tiên hàng đầu vì mục tiêu là xử lý nhiều terabyte dữ liệu nhanh nhất có thể. Tuy nhiên, trong thực tế, nếu Throughput của hệ thống bị quá tải, tài nguyên máy chủ bão hòa, Latency của toàn bộ các request sẽ lập tức tăng vọt và dẫn đến lỗi Timeout hàng loạt.
+
+### Câu hỏi 3: Tại sao P99 quan trọng hơn Average Latency?
+* **Ý nghĩa câu hỏi**: Kiểm tra hiểu biết thực tế về trải nghiệm người dùng cuối ở quy mô lớn.
+* **Trả lời mẫu**: Độ trễ trung bình thường che giấu đi những yêu cầu bị chậm nghiêm trọng (các đỉnh trễ). Chỉ số P99 cho biết thời gian phản hồi mà 1% người dùng chậm nhất đang phải gánh chịu. Ở quy mô lớn phục vụ hàng triệu người dùng, 1% đại diện cho hàng vạn khách hàng thực tế đang có trải nghiệm rất tệ (ví dụ chờ tải trang web mất hơn 10 giây). Do đó, P99 là chỉ số đáng tin cậy hơn để cam kết chất lượng dịch vụ (SLA).
+
+### Câu hỏi 4: Trong ASP.NET Core, vì sao biến đếm request cục bộ phải dùng `Interlocked.Increment`?
+* **Ý nghĩa câu hỏi**: Đánh giá hiểu biết sâu sắc về mô hình Thread Pool đa luồng trong C# .NET.
+* **Trả lời mẫu**: ASP.NET Core xử lý các yêu cầu HTTP đồng thời bằng cách phân công các luồng (Thread) từ một Thread Pool chung. Toán tử tăng giá trị thông thường như `_requestCount++` thực chất không phải là toán tử nguyên tử (Atomic Operation) mà gồm 3 bước riêng biệt: đọc từ RAM, cộng giá trị trên thanh ghi CPU, và ghi lại vào RAM. Nếu nhiều luồng cùng thực hiện lệnh này đồng thời, chúng sẽ ghi đè lên nhau gây ra Race Condition và mất dữ liệu đếm. `Interlocked.Increment` sử dụng lệnh khóa cấp CPU để bảo đảm 3 bước này diễn ra nguyên tử, an toàn đa luồng.
+*(Lưu ý: Với Node.js, do runtime hoạt động trên Event Loop đơn luồng, lệnh `count++` là an toàn và không lo bị race condition cục bộ).*
+
+### Câu hỏi 5: Sự khác biệt lớn nhất giữa Stateless và Stateful Service khi mở rộng hệ thống là gì?
+* **Ý nghĩa câu hỏi**: Kiểm tra điều kiện tiên quyết để thực hiện scale hệ thống.
+* **Trả lời mẫu**: 
+  * **Stateless Service** không giữ dữ liệu trạng thái của người dùng trên bộ nhớ riêng. Điều này cho phép ta nhân bản (scale out) hệ thống lên vô số bản sao đứng sau Load Balancer, bất kỳ bản sao nào cũng xử lý được request gửi đến.
+  * **Stateful Service** giữ trạng thái của người dùng trên bộ nhớ cục bộ, buộc Load Balancer phải sử dụng các cơ chế phức tạp như Sticky Session (gắn chặt client vào một node duy nhất). Nếu node đó bị sập, toàn bộ trạng thái của người dùng trên node đó sẽ mất sạch. Để thiết kế hệ thống lớn dễ mở rộng, ta phải giữ cho tầng ứng dụng Stateless và đẩy toàn bộ dữ liệu trạng thái sang tầng Cache/Database phân tán.
+
+### Câu hỏi 6: Bạn thiết kế hệ thống thế nào để chịu được lưu lượng traffic đột ngột tăng gấp 10 lần?
+* **Ý nghĩa câu hỏi**: Đánh giá khả năng quy hoạch dung lượng (capacity planning) và độ co giãn của kiến trúc.
+* **Trả lời mẫu**: Để hấp thụ đợt tăng tải đột ngột gấp 10 lần, tôi sẽ áp dụng các giải pháp kết hợp:
+  1. Cấu hình tự động mở rộng (**Auto-scaling**) cho cụm máy chủ dựa trên các chỉ số CPU/RAM hoặc số lượng request hiện hành.
+  2. Áp dụng cơ chế lưu trữ đệm (**Caching**) mạnh mẽ bằng CDN cho các file tĩnh và Redis Cache cho dữ liệu API động để giảm tải cho tầng Database.
+  3. Sử dụng hàng đợi tin nhắn (**Message Queue** như RabbitMQ/Kafka) để chuyển các tác vụ ghi/xử lý nặng thành bất đồng bộ, tránh làm nghẽn trực tiếp luồng API chính của người dùng.
+  4. Đặt các bộ giới hạn tần suất gọi (**Rate Limiting**) ở cổng API Gateway để bảo vệ các dịch vụ cốt lõi không bị quá tải.
+
+### Câu hỏi 7: Graceful Degradation (Tự xuống cấp thông minh) là gì và áp dụng khi nào?
+* **Ý nghĩa câu hỏi**: Đánh giá khả năng thiết kế hệ thống bền bỉ (resilience) dưới áp lực quá tải cực lớn.
+* **Trả lời mẫu**: Graceful Degradation là cơ chế chủ động tắt bớt các tính năng phụ, không cốt lõi của hệ thống khi phát hiện tải quá cao hoặc tài nguyên bị cạn kiệt, nhằm dồn toàn bộ CPU/RAM còn lại bảo vệ luồng nghiệp vụ chính. 
+  * *Ví dụ*: Đối với trang thương mại điện tử vào ngày siêu khuyến mãi Black Friday, khi hệ thống quá tải, chúng ta có thể tắt tạm thời tính năng "Gợi ý sản phẩm liên quan" hoặc "Đánh giá của khách hàng", chấp nhận hiển thị trang web đơn giản hơn nhưng bảo đảm luồng thanh toán mua hàng (Checkout) cốt lõi vẫn hoạt động thông suốt.

@@ -1,0 +1,25 @@
+name: 0-core-concepts-and-metrics-dotnet
+
+services:
+  nginx:
+    image: nginx:alpine
+    container_name: 0-core-concepts-and-metrics-nginx-dotnet
+    ports:
+      - "8080:80"
+    volumes:
+      - ./nginx.conf:/etc/nginx/conf.d/default.conf:ro
+    restart: unless-stopped
+    networks:
+      - 0-core-concepts-and-metrics-network-dotnet
+  status-service:
+    build:
+      context: ../status-service-dotnet
+      dockerfile: Dockerfile
+    expose:
+      - "3000"
+    restart: unless-stopped
+    networks:
+      - 0-core-concepts-and-metrics-network-dotnet
+networks:
+  0-core-concepts-and-metrics-network-dotnet:
+    name: 0-core-concepts-and-metrics-network-dotnet
